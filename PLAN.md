@@ -33,15 +33,15 @@ Initial scope: 2D game, text/code coordination plus image assets and UI. Audio i
 2. **Need-driven assets.** While adding a feature the agent writes code that references an asset ID (e.g. `enemy.goblin.idle`) and calls `need_declare(id, spec_hint, used_by)`. The game's asset loader draws a labelled placeholder while the file is missing. Later `needs` lists what is outstanding and `needs scan` finds referenced IDs with no manifest entry or declared need. The agent or user is then asked "may I generate these?" before any spend. Generation produces candidates, critique, then a review gallery. After approval the asset lands in the target, the manifest is updated and the placeholder is replaced.
 3. **Style setup.** The user drops sketches and references into `assets/refs/` and writes rough art direction. Cinderloom generates anchor candidates; the user picks them. Recipes and style notes are written to the repo. Later changes flag dependents as stale.
 4. **Refinement without loss.** The user asks for changes ("add a hat", "shift palette", "different pose"). Each becomes a spec item, the prompt is rebuilt from the full spec with explicit reference selection, and checklist critique reports regressions. Prefer provider edit/variation endpoints for small changes when they exist (verify in media research).
-5. **UI loop.** From a sketch or description the agent builds a screen. A configured screenshot check captures it, vision critique compares it with the mockup, and the agent iterates within a cap and then stops at a human checkpoint. UI art comes from the same anchors.
+5. **UI loop.** From a sketch or description the agent builds a screen and supplies a screenshot from its own or project-specific tooling. Vision critique compares it with the mockup, and the agent iterates within a cap before stopping at a human checkpoint. UI art comes from the same anchors.
 6. **Review.** `review` builds a local gallery (static HTML, plus a tiny local server that exists only while the review is open) showing candidates beside anchors, specs, critique and cost, with approve/reject written back to the manifest. It is not a daemon.
 7. **Resume and audit.** `status` shows in-progress work, claims, stale assets and spend. Run records export to JSONL for comparing models and costs.
 
 ## Working shape
 
-- **Standalone package:** `cinderloom/` contains CLI, MCP server, project config, state, service layer, pipeline runner, provider adapter and tools. Git-initialize this repository in stage 1; `PLAN.md` is the implementation guide, `HANDOVER.md` remains background. No initial commit is required.
+- **Standalone package:** `cinderloom/` contains CLI, MCP server, project config, state, service layer, pipeline runner, provider adapter and tools. Git-initialize this repository in stage 1; `PLAN.md` is the implementation guide. No initial commit is required.
 - **Target project:** A target repo contains its own config, `memory/`, `assets/refs/`, `assets/generated/`, `assets/manifest.json`, plus whatever code, docs and sketches it likes. Cinderloom stores local operational state outside the installable package (e.g. `.cinderloom/` per target); define an explicit location if a target is read-only. Warn if the state directory is not ignored; never silently change a target's `.gitignore`.
-- **Project config:** Names target roots, trusted check commands (including the screenshot check), the asset-reference regex, routing of models, permissions and limits. Recipes and critique templates are project-overridable. Keep build checks data-driven; do not hardcode `pytest`, `tsc` or an engine. No speculative engine plugin framework.
+- **Project config:** Names target roots, trusted check commands, the asset-reference regex, routing of models, permissions and limits. Recipes and critique templates are project-overridable. Keep build checks data-driven; do not hardcode `pytest`, `tsc` or an engine. No speculative engine plugin framework.
 - **Model selection:** OpenRouter model IDs are config values, never hardcoded recommendations. Resolve explicit run override → project assignment per pipeline step (generate, critique) → project default. Validate known capability requirements (image output, vision input, reference count); fail clearly when support is unknown. Fallback only on eligible transport/provider failure with explicit opt-in and the same budget; record every attempt. Set hard token/turn/image limits and best-effort cost reporting (provider costs may be missing); get approval before live spending beyond configured limits.
 - **Storage:** SQLite holds tasks, needs, attempts, claims and runs. The target manifest holds asset origin/approval/lineage. Do not assume they share a transaction. Run logs capture step, resolved model, prompt hash, selected refs and spec snapshot, check results, usage and errors without secrets or binary payloads.
 - **Control:** Explicit task transitions; bounded revision counts; human approval for new style anchors, asset acceptance past the revision cap, cross-target contract changes and milestone completion. Contract changes are flagged by the developer or project rules, not auto-detected.
@@ -97,7 +97,7 @@ Status of what the plan relies on. Not everything needs to be decided now; open 
 | Version control | Git; explicit path-scoped commits; status captured before/after |
 | Subprocesses | argv-form with timeouts and bounded output |
 | Platform | Windows must work |
-| Fixture targets | TypeScript/HTML first (headless-browser screenshots); Python/pygame second; Godot later |
+| Fixture targets | TypeScript/HTML first; Python/pygame second; Godot later |
 | Asset detection | Explicit `need_declare` plus configurable regex scan |
 | Memory | Plain files in the target repo (see above) |
 
@@ -115,7 +115,7 @@ Gallery implementation (hand-written HTML/JS, Jinja2, or a framework); local ser
 
 ### Open: target-side tooling
 
-Screenshot tool (Playwright, Puppeteer) and who owns it, Cinderloom or the target, plus browser binary download; TS fixture stack (plain canvas vs Phaser; Vite or similar; test runner); the game-side asset loader and placeholder convention; the pygame headless harness and how to reach specific screens.
+TS fixture stack (plain canvas vs Phaser; Vite or similar; test runner); the game-side asset loader and placeholder convention; the pygame headless harness and how to reach specific screens.
 
 ### Open: operations and security
 
@@ -123,15 +123,14 @@ Secrets handling (`.env`, environment variables, OS keyring); manifest file-lock
 
 ### Deferred by design
 
-Audio providers and formats; 3D; Godot headless screenshots and import handling; remote MCP transport; richer diff/snapshot support beyond Git status and path lists.
+Audio providers and formats; 3D; Godot import handling; remote MCP transport; richer diff/snapshot support beyond Git status and path lists.
 
 ### Decisions likely to matter most
 
 1. MCP SDK vs hand-rolled, for dynamic per-mode tool lists.
 2. Pydantic (or equivalent) for the spec and critique schemas, since the structured spec is the core of the product.
 3. Deterministic image checks alongside vision critique.
-4. Who owns screenshot tooling.
-5. Which OpenRouter models support reference-image generation; only research or a live key can answer this.
+4. Which OpenRouter models support reference-image generation; only research or a live key can answer this.
 
 ## Prototype game (manual checkpoints)
 
@@ -148,7 +147,7 @@ The project owner develops a small 2D game **by hand, alongside Cinderloom**, to
 
 *Manual checkpoint:* create the prototype repo, run `init` and `doctor` against it, add the MCP entry to the coding agent, and write the first `memory/` notes (concept, art direction, asset-ID naming). Establishes the conventions the later stages assume, with no generation yet.
 
-- `git init` this repo if absent; `.gitignore` for `.env`, `.cinderloom/`, `*.sqlite*`, virtualenvs, caches, outputs. Do not commit `HANDOVER.md` or create an initial commit without a request.
+- `git init` this repo if absent; `.gitignore` for `.env`, `.cinderloom/`, `*.sqlite*`, virtualenvs, caches, outputs. Do not create an initial commit without a request.
 - Installable package, CLI and minimal stdio MCP server. Add a **TypeScript/HTML fixture target** (separate from this source tree) with starter `memory/`, config, empty manifest and a tiny asset loader that draws placeholders. `init` and `doctor` work offline; `doctor --online` is optional and never prints the key. Missing credentials never block offline work.
 - **Pass:** clean install; offline CLI and MCP smoke tests identify the same target and permissions; config tests cover model precedence, invalid paths and missing keys. Document adding another language/engine target and running tests on Windows.
 
@@ -161,22 +160,14 @@ The project owner develops a small 2D game **by hand, alongside Cinderloom**, to
 - Expose create/inspect/approve/reject, needs and run export through CLI and matching MCP operations.
 - **Pass (offline):** restart persistence, invalid transitions, conflicting claim, release after failure, explicit approval, JSONL export, need declare/scan/dedupe against the fixture, manifest write recovery.
 
-### 3a. Code coordination and checks
-
-*Manual checkpoint:* configure its build, test and screenshot checks and drive real gameplay-code changes through change records and explicit commits. Check that the screenshot of the title screen is usable as the later UI-loop input.
-
-- Scoped read/write and named-check tools, change record (before/after Git status), optional explicit commit in trusted mode, restricted-mode denials. The agent drives; Cinderloom records.
-- Screenshot check as a normal configured check: for the TS fixture, a headless browser loads the page and writes a PNG.
-- **Pass:** fake-agent integration test edits the fixture, runs a check, produces a change record and enters `needs_review`. Tests cover failed checks, tool denial, injection text not widening permissions, log redaction, timeouts, conflicting writes, preservation of unrelated changes and a commit excluding unrelated pre-staged files.
-
-### 3b. Asset pipeline with fake provider
+### 3a. Asset pipeline with fake provider
 
 *Manual checkpoint:* write the real specs and recipes for its character, enemy and tileset assets and run them against the fake provider, so the spec format is shaped by real assets before money is spent. Use its own sketches and references as fixtures-in-spirit. The spec and checklist design is revised here if it proves awkward.
 
 - Spec model, recipe builder (rebuild prompt from full spec), reference selection with limit warnings, attempt records, checklist critique schema with regression detection, bounded revision loop (initial cap 2), staleness flagging. All against a fake image/vision provider and fixture images.
 - **Pass (offline):** needs → generate → critique → approve/reject; three successive refinement requests where final output must still satisfy every earlier spec item (fake critique detects a deliberately dropped item); reference-limit warning; revision-cap handoff to human; anchor change marks dependents stale; unknown provider capability fails clearly.
 
-### 3c. Live provider adapter
+### 3b. Live provider adapter
 
 *Manual checkpoint:* the first real generation spend: the style-anchor candidates and the player character, with the stated spend ceiling. This is also where the capability research is checked against the prototype's actual needs (reference images, poses, transparency, sprite size). Record which models and recipes worked.
 
@@ -185,10 +176,10 @@ The project owner develops a small 2D game **by hand, alongside Cinderloom**, to
 
 ### 4. Review UI and UI-vs-mockup loop
 
-*Manual checkpoint:* approve its real anchors and assets through the gallery and build the title screen and HUD from sketches via the UI loop. Judge whether the review flow is fast enough for ~20 assets.
+*Manual checkpoint:* approve its real anchors and assets through the gallery and build the title screen and HUD from sketches via the UI loop, with the coding agent supplying a screenshot of the game. Judge whether the review flow is fast enough for ~20 assets.
 
-- Static gallery plus short-lived local approval server; compare view (candidate vs anchors/spec/critique, mockup vs screenshot). UI loop: screenshot → critique against mockup → bounded iteration → human checkpoint.
-- **Pass:** offline tests cover gallery generation, approval write-back to manifest, rejected-asset flow and iteration cap. Optional live pilot of the title-screen scenario.
+- Static gallery plus short-lived local approval server; compare view (candidate vs anchors/spec/critique, mockup vs screenshot). UI loop: accept a screenshot supplied by the coding agent → critique against mockup → bounded iteration → human checkpoint. Screenshot capture remains project/agent tooling, not a Cinderloom feature.
+- **Pass:** offline tests cover gallery generation, approval write-back to manifest, rejected-asset flow, screenshot input to the UI loop and iteration cap. Optional live pilot of the title-screen scenario.
 
 ### 5. Pilot game and second target
 
@@ -197,7 +188,7 @@ The project owner develops a small 2D game **by hand, alongside Cinderloom**, to
 
 ## Dependencies, parallelism and risks
 
-- Stage 1 fixes target/config conventions. Stage 2 storage and the manifest helper can proceed in parallel once IDs and path semantics are agreed; 3a needs stage 2 ownership contracts; 3b needs the manifest, needs and the provider seam but not a live key; 3c can be developed beside 3b; stage 4 follows 3b. Capability research can run any time; media wiring waits for evidence.
+- Stage 1 fixes target/config conventions. Stage 2 storage and the manifest helper can proceed in parallel once IDs and path semantics are agreed; 3b needs the manifest, needs and the provider seam but not a live key; 3c can be developed beside 3b; stage 4 follows 3b. Capability research can run any time; media wiring waits for evidence.
 - One writer per module/worktree for implementation; one active writer per target at runtime. Do not build everything before the first end-to-end test.
 - Risks: model IDs, prices and modalities change; reference-image support and edit endpoints vary by provider; vision critique may be unreliable at fine detail (hence checklist format and human approval); initial OpenRouter key returned `401 User not found`; executing generated code on the host is a risk not mitigated by command allowlists; prompt injection through repo or image content; SQLite/manifest divergence needs recoverable errors; local gitignored state is not a durable backup.
 
