@@ -1,7 +1,6 @@
 [project]
 name = "fixture-typescript-html"
 permission_mode = "read-only"
-asset_reference_pattern = "[a-zA-Z0-9][a-zA-Z0-9._-]*"
 
 [models]
 default = "openrouter/unspecified"

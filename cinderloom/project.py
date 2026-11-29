@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -12,7 +11,6 @@ import tomli as tomllib
 
 CONFIG_NAME = "cinderloom.toml"
 DEFAULT_MODEL = "openrouter/unspecified"
-ASSET_ID_PATTERN = r"[a-zA-Z0-9][a-zA-Z0-9._-]*"
 
 
 class ProjectError(ValueError):
@@ -26,7 +24,6 @@ class Project:
     default_model: str
     models: dict[str, Any]
     checks: tuple[dict[str, Any], ...]
-    asset_reference_pattern: str
 
 
 def resolve_target(target: str | Path | None = None) -> Path:
@@ -57,14 +54,6 @@ def load_project(target: str | Path | None = None) -> Project:
     mode = project_table.get("permission_mode", "read-only")
     if not isinstance(mode, str) or mode not in {"read-only", "trusted"}:
         raise ProjectError("project.permission_mode must be 'read-only' or 'trusted'.")
-    pattern = project_table.get("asset_reference_pattern", ASSET_ID_PATTERN)
-    if not isinstance(pattern, str):
-        raise ProjectError("project.asset_reference_pattern must be a string.")
-    try:
-        re.compile(pattern)
-    except (re.error, TypeError) as exc:
-        raise ProjectError(f"Invalid project.asset_reference_pattern: {exc}") from exc
-
     models = data.get("models", {})
     if not isinstance(models, dict):
         raise ProjectError("[models] must be a TOML table.")
@@ -102,7 +91,6 @@ def load_project(target: str | Path | None = None) -> Project:
         default_model=default_model,
         models=models,
         checks=tuple(checks),
-        asset_reference_pattern=pattern,
     )
 
 

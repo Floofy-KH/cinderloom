@@ -57,11 +57,17 @@ def test_init_is_idempotent_and_preserves_user_file(tmp_path, capsys):
     first = json.loads(capsys.readouterr().out)
     assert "memory/concept.md" not in first["created"]
     assert not (target / ".gitignore").exists()
+    assert "CINDERLOOM.md" in first["created"]
+    guide = (target / "CINDERLOOM.md").read_text(encoding="utf-8")
+    assert str(target.resolve()) in guide
+    assert '"mcp", "--project"' in guide
     assert any("will not edit .gitignore" in warning for warning in first["warnings"])
     assert (target / "memory" / "concept.md").read_text(encoding="utf-8") == "my concept"
+    (target / "CINDERLOOM.md").write_text("user-edited instructions", encoding="utf-8")
     assert main(["init", "--project", str(target)]) == 0
     second = json.loads(capsys.readouterr().out)
     assert second["created"] == []
+    assert (target / "CINDERLOOM.md").read_text(encoding="utf-8") == "user-edited instructions"
 
 
 def test_model_precedence_and_path_escape_detection(tmp_path):
