@@ -87,7 +87,7 @@ Status of what the plan relies on. Not everything needs to be decided now; open 
 
 | Area | Choice |
 |---|---|
-| Implementation language | Python (version not yet chosen) |
+| Implementation language | Python 3.10+ |
 | Agent interface | MCP over stdio first; HTTP/SSE only if a remote client needs it |
 | Human interface | CLI plus a local review gallery (static HTML and a short-lived local server) |
 | Model gateway | OpenRouter; model IDs are config values |
@@ -103,7 +103,7 @@ Status of what the plan relies on. Not everything needs to be decided now; open 
 
 ### Open: Python tooling
 
-Packaging/env (pip, uv, hatch, poetry, setuptools); Python version; CLI framework (argparse, Typer, Click); MCP implementation (official `mcp` SDK/FastMCP vs hand-rolled, which affects per-mode dynamic tool lists); data validation (pydantic, dataclasses, attrs); config format (TOML is the natural default); HTTP client (httpx, requests, OpenAI-compatible SDK); SQLite access and migrations (raw `sqlite3` vs SQLAlchemy; hand-written versioned scripts vs Alembic); testing (pytest assumed; recorded-fixture approach); lint/format/type tools (ruff, mypy/pyright).
+CLI framework (argparse, Typer, Click); MCP implementation (official `mcp` SDK/FastMCP vs hand-rolled, which affects per-mode dynamic tool lists); data validation (pydantic, dataclasses, attrs); config format (TOML is the natural default); HTTP client (httpx, requests, OpenAI-compatible SDK); SQLite access and migrations (raw `sqlite3` vs SQLAlchemy; hand-written versioned scripts vs Alembic); testing (pytest assumed; recorded-fixture approach). Linting and formatting use Ruff; strict type checking uses mypy, with Pyright added to catch warnings aligned with Pylance.
 
 ### Open: asset and image pipeline
 
@@ -149,7 +149,9 @@ The project owner develops a small 2D game **by hand, alongside Cinderloom**, to
 
 - `git init` this repo if absent; `.gitignore` for `.env`, `.cinderloom/`, `*.sqlite*`, virtualenvs, caches, outputs. Do not create an initial commit without a request.
 - Installable package, CLI and minimal stdio MCP server. Add a **TypeScript/HTML fixture target** (separate from this source tree) with starter `memory/`, config, empty manifest and a tiny asset loader that draws placeholders. `init` and `doctor` work offline; `doctor --online` is optional and never prints the key. Missing credentials never block offline work.
-- **Pass:** clean install; offline CLI and MCP smoke tests identify the same target and permissions; config tests cover model precedence, invalid paths and missing keys. Document adding another language/engine target and running tests on Windows.
+- **Pass:** clean install; offline CLI and MCP smoke tests identify the same target and permissions; config tests cover model precedence, invalid paths and missing keys. Document adding another language/engine target and running tests on Windows. The repository uses `uv` with a committed lockfile; `uv sync --extra dev` and `uv run` manage the environment without manual activation. Windows is supported without requiring PowerShell-specific setup.
+
+**Stage 1 implementation decisions:** Python 3.10+ with setuptools packaging and a `pyproject.toml`; argparse CLI; official MCP Python SDK/FastMCP over stdio; TOML project config; standard-library `tomllib` (with `tomli` compatibility on Python 3.10); target-relative config and a fixed launch-time target for MCP; initial permission names `read-only` and `trusted`. The TS fixture is a small browser canvas with stable IDs and labeled placeholders. The initial manifest shape is `{\"version\": 1, \"assets\": {}}`; this is a starter convention, not yet a versioned schema contract. `doctor --online` is deliberately credential-presence-only and makes no provider request. No provider keys are needed for stage 1.
 
 ### 2. State, needs, tasks and approvals
 
