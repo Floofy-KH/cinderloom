@@ -23,6 +23,8 @@ TRANSITIONS: dict[str, set[str]] = {
     "failed": {"pending", "in_progress"},
 }
 
+SPEC_STATUSES = {"draft", "approved", "rejected"}
+
 
 class StateError(ValueError):
     """A requested state operation is invalid or conflicts with existing state."""
@@ -102,6 +104,43 @@ def _initialize(connection: sqlite3.Connection) -> None:
             decision TEXT NOT NULL CHECK (decision IN ('approved', 'rejected')),
             actor TEXT NOT NULL,
             created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS specs (
+            asset_id TEXT PRIMARY KEY,
+            subject TEXT NOT NULL DEFAULT '',
+            attributes JSON NOT NULL DEFAULT '{}',
+            palette TEXT NOT NULL DEFAULT '',
+            style_anchor_id TEXT,
+            recipe_id TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS recipes (
+            recipe_id TEXT PRIMARY KEY,
+            asset_type TEXT NOT NULL DEFAULT '',
+            prompt_template JSON NOT NULL DEFAULT '{}',
+            required_refs JSON NOT NULL DEFAULT '[]',
+            model_hint TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS attempts (
+            id TEXT PRIMARY KEY,
+            spec_id TEXT NOT NULL REFERENCES specs(asset_id) ON DELETE CASCADE,
+            recipe_id TEXT NOT NULL DEFAULT '',
+            model_used TEXT NOT NULL DEFAULT '',
+            result_path TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL CHECK (status IN ('pending', 'success', 'failed')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS critiques (
+            id TEXT PRIMARY KEY,
+            attempt_id TEXT NOT NULL REFERENCES attempts(id) ON DELETE CASCADE,
+            checklist JSON NOT NULL DEFAULT '{}',
+            notes TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
         );
         COMMIT;
         """
@@ -336,6 +375,156 @@ def export_runs(project: Project) -> list[str]:
             item["details"] = json.loads(item.pop("details_json"))
             lines.append(json.dumps(item, sort_keys=True))
         return lines
+    finally:
+        connection.close()
+
+
+def fetch_recipe(project: Project, recipe_id: str) -> dict[str, Any] | None:
+    """Load a recipe by ID. Returns None if not found."""
+    connection = connect_state(project, create=False)
+    if connection is None:
+        return None
+    try:
+        row = connection.execute(
+            "SELECT * FROM recipes WHERE recipe_id = ?", (recipe_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return dict(row)
+    finally:
+        connection.close()
+
+
+def list_recipes(project: Project, asset_type: str | None = None) -> list[dict[str, Any]]:
+    """List recipes, optionally filtered by asset_type."""
+    connection = connect_state(project, create=False)
+    if connection is None:
+        return []
+    try:
+        if asset_type:
+            rows = connection.execute(
+                "SELECT * FROM recipes WHERE asset_type = ? ORDER BY recipe_id", (asset_type,)
+            ).fetchall()
+        else:
+            rows = connection.execute("SELECT * FROM recipes ORDER BY recipe_id").fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        connection.close()
+
+
+def compile_prompt(recipe: dict[str, Any], spec: dict[str, Any], refs: dict[str, Any]) -> str:
+    """Compile a prompt from a recipe template, spec data, and reference images.
+
+    The recipe prompt_template uses Python format-style placeholders:
+    - {subject}, {palette}, {pose}, etc. from the spec
+    - {ref_identity}, {ref_pose}, etc. for references
+    - {model_hint} from the recipe
+
+    refs is a dict mapping reference role keys to their image data or IDs.
+    """
+    import json as _json
+
+    template: str = recipe.get("prompt_template", "")
+    # Start with the base template
+    prompt = template
+
+    # Interpolate spec fields
+    subject = spec.get("subject", "")
+    palette = spec.get("palette", "") or ""
+    prompt = prompt.replace("{subject}", subject)
+    prompt = prompt.replace("{palette}", palette)
+
+    # Interpolate recipe hint
+    model_hint = recipe.get("model_hint", "") or ""
+    prompt = prompt.replace("{model_hint}", model_hint)
+
+    # Handle required_refs - build reference strings
+    required_refs = _json.loads(recipe.get("required_refs", "[]"))
+    # refs parameter maps role keys to actual ref data
+    for ref_spec in required_refs:
+        ref_role = ref_spec.get("role", "")
+        # Look up reference by role in the refs dict
+        if ref_role in refs:
+            ref_id = str(refs[ref_role])
+            # Replace placeholder like {ref_identity} with the ref ID
+            placeholder = "{" + ref_role + "}"
+            prompt = prompt.replace(placeholder, ref_id)
+
+    return prompt
+
+
+def try_generate_attempt(
+    project: Project,
+    asset_id: str,
+    spec: dict[str, Any],
+    recipe_id: str,
+    refs: dict[str, Any] | None = None,
+    actor: str = "local",
+) -> dict[str, Any]:
+    """Prepare a new attempt record and return it.
+
+    This does NOT call any generation provider - it just records the attempt
+    in the state DB so the caller can fill in result_path later.
+    """
+    from .project import model_for_step
+
+    recipe = fetch_recipe(project, recipe_id)
+    if recipe is None:
+        raise StateError(f"Recipe not found: {recipe_id}")
+
+    # Resolve model: explicit override -> recipe hint -> project default
+    model = model_for_step(project, "generate", recipe.get("model_hint", ""))
+
+    now = utc_now()
+    attempt_id = str(uuid.uuid4())
+    spec_id = spec.get("asset_id", asset_id)
+
+    connection = connect_state(project, create=True)
+    if connection is None:
+        raise StateError("Could not open project state.")
+
+    try:
+        connection.execute(
+            "INSERT INTO attempts "
+            "(id, spec_id, recipe_id, model_used, result_path, status, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                attempt_id,
+                spec_id,
+                recipe_id,
+                model,
+                "",  # result_path - filled in later
+                "pending",  # status
+                now,  # created_at
+                now,  # updated_at
+            ),
+        )
+        _record_event(
+            connection,
+            "attempt_created",
+            actor,
+            {
+                "attempt_id": attempt_id,
+                "spec_id": spec_id,
+                "recipe_id": recipe_id,
+                "model": model,
+            },
+        )
+        connection.commit()
+
+        return {
+            "id": attempt_id,
+            "spec_id": spec_id,
+            "recipe_id": recipe_id,
+            "model": model,
+            "result_path": "",
+            "status": "pending",
+            "created_at": now,
+            "updated_at": now,
+        }
+    except Exception:
+        connection.rollback()
+        raise
     finally:
         connection.close()
 

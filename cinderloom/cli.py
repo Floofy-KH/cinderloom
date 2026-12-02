@@ -14,6 +14,7 @@ from .project import CONFIG_NAME, Project, ProjectError, load_project, validate_
 from .state import (
     StateError,
     claim_task,
+    compile_prompt,
     create_task,
     declare_need,
     export_runs,
@@ -23,6 +24,8 @@ from .state import (
     record_approval,
     release_task,
     transition_task,
+    try_generate_attempt,
+    utc_now,
 )
 
 MEMORY_FILES = {
@@ -169,7 +172,7 @@ def doctor_report(project: Project, online: bool = False) -> tuple[dict[str, obj
         },
         "online": {
             "requested": online,
-            "key_configured": bool(os.environ.get("OPENROUTER_API_KEY")),
+            "key_configured": bool(os.environ.get("CINDERLOOM_OPENAI_KEY")),
         }
         if online
         else None,
@@ -224,6 +227,18 @@ def _parser() -> argparse.ArgumentParser:
     needs.add_argument("--spec-hint", default="")
     needs.add_argument("--used-by", action="append", default=[])
     needs.add_argument("--actor", default="local")
+    generate = subparsers.add_parser("generate", help="generate an asset candidate")
+    generate.add_argument("--project")
+    generate.add_argument("--asset-id", required=True, help="Asset ID to generate")
+    generate.add_argument("--recipe-id", required=True, help="Recipe ID to use")
+    generate.add_argument("--actor", default="local")
+    recipes = subparsers.add_parser("recipes", help="list or manage recipes")
+    recipes.add_argument("--project")
+    recipes.add_argument("action", choices=["list", "insert"], default="list")
+    recipes.add_argument("--recipe-id", help="Recipe ID to insert (required for insert action)")
+    attempts = subparsers.add_parser("attempts", help="list attempts")
+    attempts.add_argument("--project")
+    attempts.add_argument("action", choices=["list"], default="list")
     export = subparsers.add_parser("runs", help="export operational events as JSONL")
     export.add_argument("--project")
     return parser
@@ -300,6 +315,107 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "runs":
             print("\n".join(export_runs(project)))
+            return 0
+        if args.command == "generate":
+            _require_trusted(project)
+            if not args.recipe_id:
+                raise StateError("--recipe-id is required to generate.")
+            if not args.asset_id:
+                raise StateError("--asset-id is required to generate.")
+
+            # Load the spec for this asset
+            from .state import fetch_recipe
+
+            # Find or create a spec for this asset_id
+            # For now, we look for an existing need or create a minimal spec
+            needs_result = list_needs(project)
+            matching_needs = [n for n in needs_result if n.get("asset_id") == args.asset_id]
+
+            if matching_needs:
+                # Use the first matching need's spec_hint as the basis
+                spec_hint = matching_needs[0].get("spec_hint", "")
+                # Build a minimal spec dict from the need
+                spec = {
+                    "asset_id": args.asset_id,
+                    "subject": spec_hint or args.asset_id,
+                    "attributes": {},
+                    "palette": "",
+                    "style_anchor_id": "",
+                    "recipe_id": args.recipe_id,
+                    "created_at": utc_now(),
+                    "updated_at": utc_now(),
+                }
+            else:
+                # Create a minimal spec
+                spec = {
+                    "asset_id": args.asset_id,
+                    "subject": args.asset_id,
+                    "attributes": {},
+                    "palette": "",
+                    "style_anchor_id": "",
+                    "recipe_id": args.recipe_id,
+                    "created_at": utc_now(),
+                    "updated_at": utc_now(),
+                }
+
+            # Try to create the attempt record
+            attempt = try_generate_attempt(
+                project, args.asset_id, spec, args.recipe_id, actor=args.actor
+            )
+
+            # Load the recipe and compile prompt
+            recipe = fetch_recipe(project, args.recipe_id)
+            refs: dict[str, str] = {}
+            # Would be populated from refs/ directory in a full implementation
+            prompt = compile_prompt(recipe, spec, refs) if recipe else f"Generate {args.asset_id}"
+
+            result = {
+                "attempt_id": attempt["id"],
+                "asset_id": args.asset_id,
+                "recipe_id": args.recipe_id,
+                "model": attempt["model"],
+                "prompt": prompt,
+                "status": "pending",
+                "result_path": "",
+            }
+
+            print(json.dumps(result, indent=2))
+            return 0
+        if args.command == "recipes":
+            if args.action == "list":
+                from .state import list_recipes
+
+                recipes_result = list_recipes(project)
+                print(json.dumps(recipes_result, indent=2))
+            elif args.action == "insert":
+                _require_trusted(project)
+                if not args.recipe_id:
+                    raise StateError("--recipe-id is required to insert.")
+                if not args.project:
+                    raise StateError("--project is required.")
+                from .state import connect_state, utc_now
+                conn = connect_state(project, create=True)
+                # Check if recipe already exists
+                existing = conn.execute("SELECT recipe_id FROM recipes WHERE recipe_id = ?", (args.recipe_id,)).fetchone()
+                if existing:
+                    print(f"Recipe {args.recipe_id} already exists. Use a different recipe_id or overwrite manually.")
+                    conn.close()
+                    return 0
+                # Insert minimal recipe - in a full implementation, would also prompt for prompt_template etc.
+                conn.execute("INSERT INTO recipes (recipe_id, asset_type, prompt_template, required_refs, model_hint, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (args.recipe_id, "unknown", '{}', '[]', '', utc_now(), utc_now()))
+                conn.commit()
+                conn.close()
+                print(f"Recipe {args.recipe_id} inserted successfully.")
+            return 0
+        if args.command == "attempts":
+            if args.action == "list":
+                from .state import export_runs
+
+                attempts_result = export_runs(project)
+                # Filter to only attempts (those with "attempt" in event or similar)
+                # For now, just list all runs
+                print(json.dumps(attempts_result, indent=2))
             return 0
     except (ProjectError, StateError, ManifestError) as exc:
         print(f"cinderloom: {exc}", file=sys.stderr)
