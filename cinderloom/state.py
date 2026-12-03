@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
+from .manifest import write_manifest_asset
 from .project import Project
 
 SCHEMA_VERSION = 2
@@ -161,6 +162,19 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )""",
+        """CREATE TABLE IF NOT EXISTS ui_reviews (
+            id TEXT PRIMARY KEY,
+            asset_id TEXT NOT NULL,
+            attempt_id TEXT NOT NULL REFERENCES attempts(id) ON DELETE CASCADE,
+            mockup_path TEXT NOT NULL DEFAULT '',
+            screenshot_path TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL CHECK (status IN
+                ('pending', 'needs_review', 'approved', 'rejected')),
+            iteration INTEGER NOT NULL DEFAULT 0,
+            notes TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""",
     ]
     for statement in statements:
         connection.execute(statement)
@@ -169,6 +183,260 @@ def _create_schema(connection: sqlite3.Connection) -> None:
         (SCHEMA_VERSION,),
     )
     connection.commit()
+
+
+def create_ui_review(
+    project: Project,
+    asset_id: str,
+    attempt_id: str,
+    *,
+    mockup_path: str = "",
+    screenshot_path: str = "",
+    actor: str = "local",
+) -> dict[str, Any]:
+    """Create a UI review session for an attempt.
+
+    A review session groups a candidate attempt with its mockup/screenshot
+    so a human can approve or reject it. Returns the new review record.
+    """
+    attempt = get_attempt(project, attempt_id)
+    if attempt is None:
+        raise StateError(f"Attempt not found: {attempt_id}")
+    if str(attempt["spec_id"]) != asset_id:
+        raise StateError(f"Attempt {attempt_id} does not belong to asset {asset_id}")
+
+    review_id = str(uuid.uuid4())
+    now = utc_now()
+    with _required_connection(project) as connection:
+        connection.execute(
+            "INSERT INTO ui_reviews "
+            "(id, asset_id, attempt_id, mockup_path, screenshot_path, status, "
+            "iteration, notes, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)",
+            (
+                review_id,
+                asset_id,
+                attempt_id,
+                mockup_path,
+                screenshot_path,
+                now,
+                now,
+                now,
+            ),
+        )
+        _record_event(
+            connection,
+            "ui_review_created",
+            actor,
+            {
+                "review_id": review_id,
+                "asset_id": asset_id,
+                "attempt_id": attempt_id,
+            },
+        )
+    return get_ui_review(project, review_id) or {}
+
+
+def get_ui_review(project: Project, review_id: str) -> dict[str, Any] | None:
+    """Fetch a UI review session by ID."""
+    connection = connect_state(project, create=False)
+    if connection is None:
+        return None
+    try:
+        row = connection.execute("SELECT * FROM ui_reviews WHERE id = ?", (review_id,)).fetchone()
+        if row is None:
+            return None
+        return dict(row)
+    finally:
+        connection.close()
+
+
+def list_ui_reviews(project: Project) -> list[dict[str, Any]]:
+    """List all UI review sessions."""
+    connection = connect_state(project, create=False)
+    if connection is None:
+        return []
+    try:
+        return [
+            dict(row)
+            for row in connection.execute("SELECT * FROM ui_reviews ORDER BY created_at, id")
+        ]
+    finally:
+        connection.close()
+
+
+def update_ui_review(
+    project: Project,
+    review_id: str,
+    *,
+    status: str | None = None,
+    iteration: int | None = None,
+    notes: str | None = None,
+    actor: str = "local",
+) -> dict[str, Any] | None:
+    """Update a UI review session's status, iteration, or notes."""
+    if status is not None and status not in {"pending", "needs_review", "approved", "rejected"}:
+        raise StateError(f"Invalid review status: {status}")
+    with _required_connection(project) as connection:
+        row = connection.execute("SELECT id FROM ui_reviews WHERE id = ?", (review_id,)).fetchone()
+        if row is None:
+            return None
+        updates: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            updates.append("status = ?")
+            params.append(status)
+        if iteration is not None:
+            updates.append("iteration = ?")
+            params.append(iteration)
+        if notes is not None:
+            updates.append("notes = ?")
+            params.append(notes)
+        updates.append("updated_at = ?")
+        params.append(utc_now())
+        params.append(review_id)
+        connection.execute(
+            f"UPDATE ui_reviews SET {', '.join(updates)} WHERE id = ?",
+            tuple(params),
+        )
+        _record_event(
+            connection,
+            "ui_review_updated",
+            actor,
+            {"review_id": review_id, "status": status, "iteration": iteration},
+        )
+    return get_ui_review(project, review_id)
+
+
+def record_ui_review_decision(
+    project: Project,
+    review_id: str,
+    decision: str,
+    *,
+    actor: str = "local",
+) -> dict[str, Any]:
+    """Approve or reject a UI review and write the result to the manifest.
+
+    On approval, the attempt's result_path asset is recorded in the target
+    manifest with approval status and lineage. On rejection, only the review
+    status changes.
+    """
+    if decision not in {"approved", "rejected"}:
+        raise StateError("Review decision must be 'approved' or 'rejected'.")
+    review = get_ui_review(project, review_id)
+    if review is None:
+        raise StateError(f"Review not found: {review_id}")
+    if review["status"] in {"approved", "rejected"}:
+        raise StateError(f"Review {review_id} already {review['status']}.")
+
+    new_status = "approved" if decision == "approved" else "rejected"
+    update_ui_review(project, review_id, status=new_status, actor=actor)
+
+    result: dict[str, Any] = {
+        "review_id": review_id,
+        "decision": decision,
+        "actor": actor,
+    }
+
+    if decision == "approved":
+        attempt = get_attempt(project, str(review["attempt_id"]))
+        if attempt is None:
+            raise StateError(f"Attempt not found: {review['attempt_id']}")
+        result_path = str(attempt["result_path"] or "")
+        if not result_path:
+            raise StateError("Approved attempt has no result path.")
+        asset = {
+            "version": 1,
+            "origin": "cinderloom",
+            "attempt_id": str(attempt["id"]),
+            "result_path": result_path,
+            "approved_by": actor,
+            "approved_at": utc_now(),
+            "status": "approved",
+        }
+        write_manifest_asset(project, str(review["asset_id"]), asset)
+        result["manifest_asset_id"] = str(review["asset_id"])
+        result["result_path"] = result_path
+
+    return result
+
+
+def run_ui_loop(
+    project: Project,
+    review_id: str,
+    *,
+    screenshot_path: str,
+    mockup_path: str,
+    critique_fn: Any,
+    max_iterations: int = 3,
+    actor: str = "local",
+) -> dict[str, Any]:
+    """Run a bounded UI-vs-mockup critique loop.
+
+    Critiques the supplied screenshot against the mockup using critique_fn.
+    On failure, increments the review iteration and records a revision event.
+    Stops when the critique passes, the iteration cap is reached, or the
+    review is already decided. Returns the final loop state; callers decide
+    approval at the human checkpoint.
+    """
+    review = get_ui_review(project, review_id)
+    if review is None:
+        raise StateError(f"Review not found: {review_id}")
+    if review["status"] in {"approved", "rejected"}:
+        raise StateError(f"Review {review_id} already {review['status']}.")
+
+    current_screenshot = screenshot_path
+    iteration = int(review["iteration"] or 0)
+    attempts: list[dict[str, Any]] = []
+
+    while iteration < max_iterations:
+        result = critique_fn(current_screenshot, mockup_path)
+        attempts.append(
+            {
+                "iteration": iteration,
+                "screenshot_path": current_screenshot,
+                "mockup_path": mockup_path,
+                "critique": result,
+            }
+        )
+        if result.get("all_passed"):
+            update_ui_review(
+                project,
+                review_id,
+                iteration=iteration,
+                notes="UI loop passed critique at iteration " + str(iteration),
+                actor=actor,
+            )
+            return {
+                "review_id": review_id,
+                "status": "passed",
+                "iteration": iteration,
+                "attempts": attempts,
+                "human_checkpoint": True,
+            }
+        iteration += 1
+        update_ui_review(
+            project,
+            review_id,
+            iteration=iteration,
+            notes="UI loop iteration " + str(iteration) + " failed critique",
+            actor=actor,
+        )
+
+    update_ui_review(
+        project,
+        review_id,
+        iteration=iteration,
+        notes="UI loop reached iteration cap " + str(max_iterations),
+        actor=actor,
+    )
+    return {
+        "review_id": review_id,
+        "status": "capped",
+        "iteration": iteration,
+        "attempts": attempts,
+        "human_checkpoint": True,
+    }
 
 
 def _record_event(

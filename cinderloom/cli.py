@@ -26,11 +26,13 @@ from .project import (
     model_for_step,
     validate_config_paths,
 )
+from .review_server import serve_reviews
 from .state import (
     StateError,
     claim_task,
     connect_state,
     create_task,
+    create_ui_review,
     declare_need,
     export_runs,
     generate_asset_pipeline,
@@ -40,10 +42,13 @@ from .state import (
     list_needs,
     list_recipes,
     list_tasks,
+    list_ui_reviews,
     record_approval,
+    record_ui_review_decision,
     release_task,
     revise_asset_pipeline,
     transition_task,
+    update_ui_review,
     utc_now,
 )
 
@@ -152,7 +157,7 @@ Do not change the mode to make a tool available.
 
 Cinderloom currently provides project/doctor checks, task and need listing, and
 (in trusted mode) task operations, need declaration, and target initialization.
-Asset generation and review tools are not implemented yet.
+Asset generation, attempt revision, critique listing, and UI review sessions are available.
 """
 
 
@@ -308,6 +313,20 @@ def _parser() -> argparse.ArgumentParser:
     critiques = subparsers.add_parser("critiques", help="list critiques")
     critiques.add_argument("--project")
     critiques.add_argument("action", choices=["list"], default="list")
+    review = subparsers.add_parser("review", help="UI review sessions and approvals")
+    review.add_argument("--project")
+    review.add_argument("action", choices=["create", "update", "decide", "list"], default="list")
+    review.add_argument("--id", dest="id")
+    review.add_argument("--asset-id")
+    review.add_argument("--attempt-id")
+    review.add_argument("--mockup-path", default="")
+    review.add_argument("--screenshot-path", default="")
+    review.add_argument("--status", choices=["pending", "needs_review", "approved", "rejected"])
+    review.add_argument("--iteration", type=int, default=0)
+    review.add_argument("--notes", default="")
+    review.add_argument("--decision", choices=["approved", "rejected"])
+    review.add_argument("--actor", default="local")
+    review.add_argument("--open-browser", action="store_true", default=False)
     export = subparsers.add_parser("runs", help="export operational events as JSONL")
     export.add_argument("--project")
     return parser
@@ -519,6 +538,58 @@ def main(argv: list[str] | None = None) -> int:
             if args.action == "list":
                 critiques_result = list_critiques(project)
                 print(json.dumps(critiques_result, indent=2))
+            return 0
+        if args.command == "review":
+            review_result: object
+            if args.action == "create":
+                _require_trusted(project)
+                if not args.asset_id or not args.attempt_id:
+                    raise StateError("--asset-id and --attempt-id are required.")
+                review_result = create_ui_review(
+                    project,
+                    args.asset_id,
+                    args.attempt_id,
+                    mockup_path=args.mockup_path or "",
+                    screenshot_path=args.screenshot_path or "",
+                    actor=args.actor,
+                )
+            elif args.action == "update":
+                _require_trusted(project)
+                if not args.id:
+                    raise StateError("--id is required to update a review.")
+                review_result = update_ui_review(
+                    project,
+                    args.id,
+                    status=args.status,
+                    iteration=args.iteration,
+                    notes=args.notes,
+                    actor=args.actor,
+                )
+            elif args.action == "decide":
+                _require_trusted(project)
+                if not args.id:
+                    raise StateError("--id is required to decide a review.")
+                if args.decision not in {"approved", "rejected"}:
+                    raise StateError("--decision must be 'approved' or 'rejected'.")
+                review_result = record_ui_review_decision(
+                    project, args.id, args.decision, actor=args.actor
+                )
+            elif args.action == "list":
+                review_result = list_ui_reviews(project)
+            elif args.action == "serve":
+                url = serve_reviews(project, open_browser=args.open_browser)
+                print(json.dumps({"server_url": url}, indent=2))
+                try:
+                    while True:
+                        import time
+
+                        time.sleep(3600)
+                except KeyboardInterrupt:
+                    print("Server stopped.")
+                return 0
+            else:
+                review_result = {"error": f"unknown review action: {args.action}"}
+            print(json.dumps(review_result, indent=2))
             return 0
     except (ProjectError, StateError, ManifestError) as exc:
         print(f"cinderloom: {exc}", file=sys.stderr)
