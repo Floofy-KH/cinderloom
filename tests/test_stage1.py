@@ -27,14 +27,14 @@ def test_doctor_online_reports_presence_without_disclosing_key(tmp_path, monkeyp
     (target / "cinderloom.toml").write_text(
         '[project]\npermission_mode="read-only"\n', encoding="utf-8"
     )
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("CINDERLOOM_OPENAI_KEY", raising=False)
     assert main(["doctor", "--project", str(target)]) == 0
     assert json.loads(capsys.readouterr().out)["offline"]["ok"] is True
     assert main(["doctor", "--project", str(target), "--online"]) == 0
     assert json.loads(capsys.readouterr().out)["online"]["key_configured"] is False
 
     secret = "test-secret-value"
-    monkeypatch.setenv("OPENROUTER_API_KEY", secret)
+    monkeypatch.setenv("CINDERLOOM_OPENAI_KEY", secret)
     assert main(["doctor", "--project", str(target), "--online"]) == 0
     output = capsys.readouterr().out
     assert secret not in output
