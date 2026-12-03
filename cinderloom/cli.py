@@ -10,25 +10,28 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .fake_provider import critique_image as fake_critique_image
+from .fake_provider import generate_image as fake_generate_image
 from .manifest import ManifestError
 from .project import CONFIG_NAME, Project, ProjectError, load_project, validate_config_paths
 from .state import (
     StateError,
     claim_task,
-    compile_prompt,
     connect_state,
     create_task,
     declare_need,
     export_runs,
-    fetch_recipe,
+    generate_asset_pipeline,
     get_task,
+    list_attempts,
+    list_critiques,
     list_needs,
     list_recipes,
     list_tasks,
     record_approval,
     release_task,
+    revise_asset_pipeline,
     transition_task,
-    try_generate_attempt,
     utc_now,
 )
 
@@ -240,9 +243,13 @@ def _parser() -> argparse.ArgumentParser:
     recipes.add_argument("--project")
     recipes.add_argument("action", choices=["list", "insert"], default="list")
     recipes.add_argument("--recipe-id", help="Recipe ID to insert (required for insert action)")
-    attempts = subparsers.add_parser("attempts", help="list attempts")
+    attempts = subparsers.add_parser("attempts", help="list attempts or revise one")
     attempts.add_argument("--project")
-    attempts.add_argument("action", choices=["list"], default="list")
+    attempts.add_argument("action", choices=["list", "revise"], default="list")
+    attempts.add_argument("--previous-attempt-id", help="Attempt ID to revise (for revise action)")
+    critiques = subparsers.add_parser("critiques", help="list critiques")
+    critiques.add_argument("--project")
+    critiques.add_argument("action", choices=["list"], default="list")
     export = subparsers.add_parser("runs", help="export operational events as JSONL")
     export.add_argument("--project")
     return parser
@@ -327,16 +334,13 @@ def main(argv: list[str] | None = None) -> int:
             if not args.asset_id:
                 raise StateError("--asset-id is required to generate.")
 
-            # Find or create a spec for this asset_id
-            # For now, we look for an existing need or create a minimal spec
+            # Build spec from existing need or minimal default
             needs_result = list_needs(project)
             matching_needs = [n for n in needs_result if n.get("asset_id") == args.asset_id]
 
             spec: dict[str, Any]
             if matching_needs:
-                # Use the first matching need's spec_hint as the basis
                 spec_hint = matching_needs[0].get("spec_hint", "")
-                # Build a minimal spec dict from the need
                 spec = {
                     "asset_id": args.asset_id,
                     "subject": spec_hint or args.asset_id,
@@ -344,11 +348,8 @@ def main(argv: list[str] | None = None) -> int:
                     "palette": "",
                     "style_anchor_id": "",
                     "recipe_id": args.recipe_id,
-                    "created_at": utc_now(),
-                    "updated_at": utc_now(),
                 }
             else:
-                # Create a minimal spec
                 spec = {
                     "asset_id": args.asset_id,
                     "subject": args.asset_id,
@@ -356,30 +357,20 @@ def main(argv: list[str] | None = None) -> int:
                     "palette": "",
                     "style_anchor_id": "",
                     "recipe_id": args.recipe_id,
-                    "created_at": utc_now(),
-                    "updated_at": utc_now(),
                 }
 
-            # Try to create the attempt record
-            attempt = try_generate_attempt(
-                project, args.asset_id, spec, args.recipe_id, actor=args.actor
+            output_path = project.root / ".cinderloom" / "outputs" / f"{args.asset_id}.png"
+
+            result = generate_asset_pipeline(
+                project,
+                asset_id=args.asset_id,
+                recipe_id=args.recipe_id,
+                generate_fn=fake_generate_image,
+                critique_fn=fake_critique_image,
+                spec=spec,
+                output_path=output_path,
+                actor=args.actor,
             )
-
-            # Load the recipe and compile prompt
-            recipe = fetch_recipe(project, args.recipe_id)
-            refs: dict[str, str] = {}
-            # Would be populated from refs/ directory in a full implementation
-            prompt = compile_prompt(recipe, spec, refs) if recipe else f"Generate {args.asset_id}"
-
-            result = {
-                "attempt_id": attempt["id"],
-                "asset_id": args.asset_id,
-                "recipe_id": args.recipe_id,
-                "model": attempt["model"],
-                "prompt": prompt,
-                "status": "pending",
-                "result_path": "",
-            }
 
             print(json.dumps(result, indent=2))
             return 0
@@ -430,10 +421,28 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "attempts":
             if args.action == "list":
-                attempts_result = export_runs(project)
-                # Filter to only attempts (those with "attempt" in event or similar)
-                # For now, just list all runs
+                attempts_result = list_attempts(project)
                 print(json.dumps(attempts_result, indent=2))
+            elif args.action == "revise":
+                _require_trusted(project)
+                if not args.previous_attempt_id:
+                    raise StateError("--previous-attempt-id is required to revise.")
+                revised_name = f"revised-{args.previous_attempt_id[:8]}.png"
+                output_path = project.root / ".cinderloom" / "outputs" / revised_name
+                result = revise_asset_pipeline(
+                    project,
+                    previous_attempt_id=args.previous_attempt_id,
+                    generate_fn=fake_generate_image,
+                    critique_fn=fake_critique_image,
+                    output_path=output_path,
+                    actor=args.actor,
+                )
+                print(json.dumps(result, indent=2))
+            return 0
+        if args.command == "critiques":
+            if args.action == "list":
+                critiques_result = list_critiques(project)
+                print(json.dumps(critiques_result, indent=2))
             return 0
     except (ProjectError, StateError, ManifestError) as exc:
         print(f"cinderloom: {exc}", file=sys.stderr)

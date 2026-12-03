@@ -28,12 +28,13 @@ def _chunk(chunk_type: bytes, data: bytes) -> bytes:
 def generate_image(
     prompt: str,
     refs: dict[str, Any],
-    output_path: Path,
+    output_path: Path | None = None,
 ) -> dict[str, Any]:
     """Render a deterministic placeholder PNG from a prompt.
 
-    Returns image metadata (width, height, format, mode, prompt_hash). The
-    image bytes are a pure function of the prompt and refs.
+    Returns image metadata (width, height, format, mode, prompt_hash,
+    result_path). The image bytes are a pure function of the prompt and refs.
+    If output_path is None, no file is written and result_path is empty.
     """
     digest = hashlib.sha256(prompt.encode("utf-8")).digest()
     ref_hash = hashlib.sha256(json.dumps(refs, sort_keys=True).encode("utf-8")).digest()
@@ -58,10 +59,14 @@ def generate_image(
 
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_bytes(
-        PNG_SIGNATURE + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", compressed) + _chunk(b"IEND", b"")
-    )
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(
+            PNG_SIGNATURE
+            + _chunk(b"IHDR", ihdr)
+            + _chunk(b"IDAT", compressed)
+            + _chunk(b"IEND", b"")
+        )
 
     return {
         "width": width,
@@ -69,11 +74,12 @@ def generate_image(
         "format": "png",
         "mode": "RGBA",
         "prompt_hash": combined.hex(),
+        "result_path": str(output_path) if output_path is not None else "",
     }
 
 
 def critique_image(
-    image_path: Path,
+    image_path: str | Path,
     spec_items: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Deterministically critique an image against a list of spec items.
@@ -82,7 +88,7 @@ def critique_image(
     of the image bytes and the spec items, so the same inputs always produce
     the same checklist.
     """
-    image_bytes = image_path.read_bytes()
+    image_bytes = Path(image_path).read_bytes()
     image_hash = hashlib.sha256(image_bytes).hexdigest()
 
     checklist: list[dict[str, Any]] = []

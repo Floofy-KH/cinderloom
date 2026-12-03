@@ -544,6 +544,7 @@ def try_generate_attempt(
             "model": model,
             "result_path": "",
             "status": "pending",
+            "parent_attempt_id": parent_attempt_id,
             "created_at": now,
             "updated_at": now,
         }
@@ -808,7 +809,10 @@ def revision_cap_for(project: Project, step: str) -> int:
 
 
 def revision_count_for_attempt(project: Project, attempt_id: str) -> int:
-    """Count how many revision attempts descend from a given attempt."""
+    """Count direct revision attempts (children) of a given attempt.
+
+    Returns the number of attempts whose parent_attempt_id points to attempt_id.
+    """
     connection = connect_state(project, create=False)
     if connection is None:
         return 0
@@ -820,6 +824,35 @@ def revision_count_for_attempt(project: Project, attempt_id: str) -> int:
             "SELECT COUNT(*) FROM attempts WHERE parent_attempt_id = ?",
             (attempt_id,),
         ).fetchone()[0]
+        return int(count)
+    finally:
+        connection.close()
+
+
+def revision_depth_for_attempt(project: Project, attempt_id: str) -> int:
+    """Count ancestor attempts up the parent_attempt_id chain (revision depth).
+
+    A root attempt returns 0; its first revision returns 1; the next returns 2;
+    and so on. Used to enforce the revision cap per attempt lineage.
+    """
+    connection = connect_state(project, create=False)
+    if connection is None:
+        return 0
+    try:
+        count = 0
+        current_id = attempt_id
+        while True:
+            row = connection.execute(
+                "SELECT parent_attempt_id FROM attempts WHERE id = ?",
+                (current_id,),
+            ).fetchone()
+            if row is None:
+                break
+            parent_id = row[0]
+            if parent_id is None:
+                break
+            count += 1
+            current_id = parent_id
         return int(count)
     finally:
         connection.close()
@@ -851,8 +884,10 @@ def generate_asset_pipeline(
     *,
     asset_id: str,
     recipe_id: str,
-    provider: Any,
+    generate_fn: Any,
+    critique_fn: Any,
     spec: dict[str, Any] | None = None,
+    output_path: Path | None = None,
     parent_attempt_id: str | None = None,
     actor: str = "local",
 ) -> dict[str, Any]:
@@ -862,10 +897,10 @@ def generate_asset_pipeline(
     1. Upsert the spec for the asset (or use the provided spec).
     2. Create an attempt record.
     3. Compile the prompt from recipe + spec.
-    4. Call provider.generate_image to render the candidate.
+    4. Call generate_fn to render the candidate.
     5. Complete the attempt with the result path.
     6. Build spec items from the spec.
-    7. Call provider.critique_image to score each spec item.
+    7. Call critique_fn to score each spec item.
     8. Record the critique.
     9. If not all passed and revision cap allows, create a revision attempt.
 
@@ -908,7 +943,7 @@ def generate_asset_pipeline(
     refs: dict[str, Any] = {}
     prompt = compile_prompt(recipe, spec, refs) if recipe else f"Generate {asset_id}"
 
-    generated = provider.generate_image(prompt, refs)
+    generated = generate_fn(prompt, refs, output_path) if output_path else generate_fn(prompt, refs)
 
     result_path = str(generated.get("result_path", ""))
     complete_attempt(
@@ -918,9 +953,10 @@ def generate_asset_pipeline(
         status="success",
         actor=actor,
     )
+    attempt = cast("dict[str, Any]", get_attempt(project, attempt["id"]))
 
     spec_items = _spec_items_from_spec(spec)
-    critique_result = provider.critique_image(result_path, spec_items)
+    critique_result = critique_fn(result_path, spec_items)
 
     record_critique(
         project,
@@ -932,7 +968,7 @@ def generate_asset_pipeline(
 
     all_passed = bool(critique_result.get("all_passed", False))
     revision_cap = revision_cap_for(project, "generate")
-    current_count = revision_count_for_attempt(project, attempt["id"])
+    current_count = revision_depth_for_attempt(project, attempt["id"])
 
     revision_info: dict[str, Any] = {
         "all_passed": all_passed,
@@ -954,8 +990,10 @@ def revise_asset_pipeline(
     project: Project,
     *,
     previous_attempt_id: str,
-    provider: Any,
+    generate_fn: Any,
+    critique_fn: Any,
     spec_updates: dict[str, Any] | None = None,
+    output_path: Path | None = None,
     actor: str = "local",
 ) -> dict[str, Any]:
     """Create a revision attempt from a previous attempt.
@@ -984,8 +1022,10 @@ def revise_asset_pipeline(
         project,
         asset_id=asset_id,
         recipe_id=recipe_id,
-        provider=provider,
+        generate_fn=generate_fn,
+        critique_fn=critique_fn,
         spec=merged_spec,
+        output_path=output_path,
         parent_attempt_id=previous_attempt_id,
         actor=actor,
     )
