@@ -8,6 +8,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from .manifest import ManifestError
 from .project import CONFIG_NAME, Project, ProjectError, load_project, validate_config_paths
@@ -15,11 +16,14 @@ from .state import (
     StateError,
     claim_task,
     compile_prompt,
+    connect_state,
     create_task,
     declare_need,
     export_runs,
+    fetch_recipe,
     get_task,
     list_needs,
+    list_recipes,
     list_tasks,
     record_approval,
     release_task,
@@ -323,14 +327,12 @@ def main(argv: list[str] | None = None) -> int:
             if not args.asset_id:
                 raise StateError("--asset-id is required to generate.")
 
-            # Load the spec for this asset
-            from .state import fetch_recipe
-
             # Find or create a spec for this asset_id
             # For now, we look for an existing need or create a minimal spec
             needs_result = list_needs(project)
             matching_needs = [n for n in needs_result if n.get("asset_id") == args.asset_id]
 
+            spec: dict[str, Any]
             if matching_needs:
                 # Use the first matching need's spec_hint as the basis
                 spec_hint = matching_needs[0].get("spec_hint", "")
@@ -383,8 +385,6 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "recipes":
             if args.action == "list":
-                from .state import list_recipes
-
                 recipes_result = list_recipes(project)
                 print(json.dumps(recipes_result, indent=2))
             elif args.action == "insert":
@@ -393,25 +393,43 @@ def main(argv: list[str] | None = None) -> int:
                     raise StateError("--recipe-id is required to insert.")
                 if not args.project:
                     raise StateError("--project is required.")
-                from .state import connect_state, utc_now
                 conn = connect_state(project, create=True)
+                if conn is None:
+                    raise StateError("Could not open project state.")
                 # Check if recipe already exists
-                existing = conn.execute("SELECT recipe_id FROM recipes WHERE recipe_id = ?", (args.recipe_id,)).fetchone()
+                existing = conn.execute(
+                    "SELECT recipe_id FROM recipes WHERE recipe_id = ?",
+                    (args.recipe_id,),
+                ).fetchone()
                 if existing:
-                    print(f"Recipe {args.recipe_id} already exists. Use a different recipe_id or overwrite manually.")
+                    print(
+                        f"Recipe {args.recipe_id} already exists. "
+                        "Use a different recipe_id or overwrite manually."
+                    )
                     conn.close()
                     return 0
-                # Insert minimal recipe - in a full implementation, would also prompt for prompt_template etc.
-                conn.execute("INSERT INTO recipes (recipe_id, asset_type, prompt_template, required_refs, model_hint, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (args.recipe_id, "unknown", '{}', '[]', '', utc_now(), utc_now()))
+                # Insert minimal recipe; prompt_template etc. come later.
+                conn.execute(
+                    "INSERT INTO recipes "
+                    "(recipe_id, asset_type, prompt_template, required_refs, model_hint, "
+                    "created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        args.recipe_id,
+                        "unknown",
+                        "{}",
+                        "[]",
+                        "",
+                        utc_now(),
+                        utc_now(),
+                    ),
+                )
                 conn.commit()
                 conn.close()
                 print(f"Recipe {args.recipe_id} inserted successfully.")
             return 0
         if args.command == "attempts":
             if args.action == "list":
-                from .state import export_runs
-
                 attempts_result = export_runs(project)
                 # Filter to only attempts (those with "attempt" in event or similar)
                 # For now, just list all runs

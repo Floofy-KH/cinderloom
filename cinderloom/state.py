@@ -13,7 +13,7 @@ from typing import Any, cast
 
 from .project import Project
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 TASK_STATUSES = {"pending", "in_progress", "needs_review", "done", "failed"}
 TRANSITIONS: dict[str, set[str]] = {
     "pending": {"in_progress", "failed"},
@@ -53,22 +53,40 @@ def connect_state(project: Project, *, create: bool = True) -> sqlite3.Connectio
         _initialize(connection)
     else:
         version_row = connection.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
-        if version_row is None or version_row["version"] != SCHEMA_VERSION:
+        if version_row is None:
             connection.close()
-            raise StateError("State database schema is missing or unsupported.")
+            raise StateError("State database schema is missing.")
+        if int(version_row["version"]) != SCHEMA_VERSION:
+            connection.close()
+            raise StateError("State database schema is unsupported.")
     return connection
 
 
+def _migrate(connection: sqlite3.Connection, from_version: int) -> None:
+    """Migrate schema from an older version to SCHEMA_VERSION."""
+    if from_version == 1:
+        connection.execute(
+            "ALTER TABLE attempts ADD COLUMN parent_attempt_id "
+            "TEXT REFERENCES attempts(id) ON DELETE SET NULL"
+        )
+    connection.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))
+
+
 def _initialize(connection: sqlite3.Connection) -> None:
-    connection.executescript(
-        """
-        BEGIN IMMEDIATE;
-        CREATE TABLE IF NOT EXISTS schema_version (
-            version INTEGER NOT NULL
-        );
-        INSERT INTO schema_version (version)
-            SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_version);
-        CREATE TABLE IF NOT EXISTS tasks (
+    _create_schema(connection)
+    version_row = connection.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
+    if version_row is None:
+        raise StateError("State database schema is missing.")
+    if int(version_row["version"]) < SCHEMA_VERSION:
+        _migrate(connection, int(version_row["version"]))
+    elif int(version_row["version"]) > SCHEMA_VERSION:
+        raise StateError("State database schema is newer or unsupported.")
+
+
+def _create_schema(connection: sqlite3.Connection) -> None:
+    statements = [
+        "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)",
+        """CREATE TABLE IF NOT EXISTS tasks (
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
             description TEXT NOT NULL DEFAULT '',
@@ -77,35 +95,35 @@ def _initialize(connection: sqlite3.Connection) -> None:
             actor TEXT NOT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS needs (
+        )""",
+        """CREATE TABLE IF NOT EXISTS needs (
             asset_id TEXT PRIMARY KEY,
             spec_hint TEXT NOT NULL DEFAULT '',
             used_by_json TEXT NOT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS runs (
+        )""",
+        """CREATE TABLE IF NOT EXISTS runs (
             id TEXT PRIMARY KEY,
             event TEXT NOT NULL,
             actor TEXT NOT NULL,
             created_at TEXT NOT NULL,
             details_json TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS claims (
+        )""",
+        """CREATE TABLE IF NOT EXISTS claims (
             target_id TEXT PRIMARY KEY CHECK (target_id = 'target'),
             task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
             actor TEXT NOT NULL,
             acquired_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS approvals (
+        )""",
+        """CREATE TABLE IF NOT EXISTS approvals (
             id TEXT PRIMARY KEY,
             task_id TEXT NOT NULL REFERENCES tasks(id),
             decision TEXT NOT NULL CHECK (decision IN ('approved', 'rejected')),
             actor TEXT NOT NULL,
             created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS specs (
+        )""",
+        """CREATE TABLE IF NOT EXISTS specs (
             asset_id TEXT PRIMARY KEY,
             subject TEXT NOT NULL DEFAULT '',
             attributes JSON NOT NULL DEFAULT '{}',
@@ -114,8 +132,8 @@ def _initialize(connection: sqlite3.Connection) -> None:
             recipe_id TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS recipes (
+        )""",
+        """CREATE TABLE IF NOT EXISTS recipes (
             recipe_id TEXT PRIMARY KEY,
             asset_type TEXT NOT NULL DEFAULT '',
             prompt_template JSON NOT NULL DEFAULT '{}',
@@ -123,9 +141,10 @@ def _initialize(connection: sqlite3.Connection) -> None:
             model_hint TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS attempts (
+        )""",
+        """CREATE TABLE IF NOT EXISTS attempts (
             id TEXT PRIMARY KEY,
+            parent_attempt_id TEXT REFERENCES attempts(id) ON DELETE SET NULL,
             spec_id TEXT NOT NULL REFERENCES specs(asset_id) ON DELETE CASCADE,
             recipe_id TEXT NOT NULL DEFAULT '',
             model_used TEXT NOT NULL DEFAULT '',
@@ -133,21 +152,23 @@ def _initialize(connection: sqlite3.Connection) -> None:
             status TEXT NOT NULL CHECK (status IN ('pending', 'success', 'failed')),
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS critiques (
+        )""",
+        """CREATE TABLE IF NOT EXISTS critiques (
             id TEXT PRIMARY KEY,
             attempt_id TEXT NOT NULL REFERENCES attempts(id) ON DELETE CASCADE,
             checklist JSON NOT NULL DEFAULT '{}',
             notes TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
-        );
-        COMMIT;
-        """
+        )""",
+    ]
+    for statement in statements:
+        connection.execute(statement)
+    connection.execute(
+        "INSERT OR IGNORE INTO schema_version (version) VALUES (?)",
+        (SCHEMA_VERSION,),
     )
-    version = connection.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
-    if version is None or version[0] != SCHEMA_VERSION:
-        raise StateError("State database schema is newer or unsupported.")
+    connection.commit()
 
 
 def _record_event(
@@ -458,7 +479,9 @@ def try_generate_attempt(
     asset_id: str,
     spec: dict[str, Any],
     recipe_id: str,
+    *,
     refs: dict[str, Any] | None = None,
+    parent_attempt_id: str | None = None,
     actor: str = "local",
 ) -> dict[str, Any]:
     """Prepare a new attempt record and return it.
@@ -486,10 +509,12 @@ def try_generate_attempt(
     try:
         connection.execute(
             "INSERT INTO attempts "
-            "(id, spec_id, recipe_id, model_used, result_path, status, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "(id, parent_attempt_id, spec_id, recipe_id, model_used, "
+            "result_path, status, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 attempt_id,
+                parent_attempt_id,
                 spec_id,
                 recipe_id,
                 model,
@@ -527,6 +552,443 @@ def try_generate_attempt(
         raise
     finally:
         connection.close()
+
+
+def upsert_spec(
+    project: Project,
+    asset_id: str,
+    *,
+    subject: str = "",
+    attributes: dict[str, Any] | None = None,
+    palette: str = "",
+    style_anchor_id: str | None = None,
+    recipe_id: str = "",
+    actor: str = "local",
+) -> dict[str, Any]:
+    """Create or update an asset spec record.
+
+    Specs are the structured source of truth for one asset. Updating a spec
+    merges fields without silently dropping previously set values.
+    """
+    if attributes is None:
+        attributes = {}
+    now = utc_now()
+    with _required_connection(project) as connection:
+        row = connection.execute("SELECT * FROM specs WHERE asset_id = ?", (asset_id,)).fetchone()
+        if row is None:
+            connection.execute(
+                "INSERT INTO specs "
+                "(asset_id, subject, attributes, palette, style_anchor_id, "
+                "recipe_id, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    asset_id,
+                    subject,
+                    json.dumps(attributes, sort_keys=True),
+                    palette,
+                    style_anchor_id,
+                    recipe_id,
+                    now,
+                    now,
+                ),
+            )
+            _record_event(
+                connection,
+                "spec_created",
+                actor,
+                {"asset_id": asset_id, "recipe_id": recipe_id},
+            )
+        else:
+            old_attributes = json.loads(str(row["attributes"] or "{}"))
+            merged_attributes = {**old_attributes, **attributes}
+            connection.execute(
+                "UPDATE specs "
+                "SET subject = ?, attributes = ?, palette = ?, "
+                "style_anchor_id = ?, recipe_id = ?, updated_at = ? "
+                "WHERE asset_id = ?",
+                (
+                    subject or str(row["subject"] or ""),
+                    json.dumps(merged_attributes, sort_keys=True),
+                    palette or str(row["palette"] or ""),
+                    style_anchor_id if style_anchor_id is not None else row["style_anchor_id"],
+                    recipe_id or str(row["recipe_id"] or ""),
+                    now,
+                    asset_id,
+                ),
+            )
+            _record_event(
+                connection,
+                "spec_updated",
+                actor,
+                {"asset_id": asset_id, "recipe_id": recipe_id},
+            )
+    spec = get_spec(project, asset_id)
+    if spec is None:
+        raise StateError(f"Spec not found after upsert: {asset_id}")
+    return spec
+
+
+def get_spec(project: Project, asset_id: str) -> dict[str, Any] | None:
+    """Fetch a spec record by asset ID."""
+    connection = connect_state(project, create=False)
+    if connection is None:
+        return None
+    try:
+        row = connection.execute("SELECT * FROM specs WHERE asset_id = ?", (asset_id,)).fetchone()
+        if row is None:
+            return None
+        spec = dict(row)
+        spec["attributes"] = json.loads(str(spec["attributes"] or "{}"))
+        return spec
+    finally:
+        connection.close()
+
+
+def list_specs(project: Project) -> list[dict[str, Any]]:
+    """List all spec records."""
+    connection = connect_state(project, create=False)
+    if connection is None:
+        return []
+    try:
+        result: list[dict[str, Any]] = []
+        for row in connection.execute("SELECT * FROM specs ORDER BY asset_id"):
+            item = dict(row)
+            item["attributes"] = json.loads(str(item["attributes"] or "{}"))
+            result.append(item)
+        return result
+    finally:
+        connection.close()
+
+
+def complete_attempt(
+    project: Project,
+    attempt_id: str,
+    *,
+    result_path: str,
+    status: str = "success",
+    actor: str = "local",
+) -> dict[str, Any] | None:
+    """Record the generation result path and status for an attempt."""
+    if status not in {"pending", "success", "failed"}:
+        raise StateError(f"Unknown attempt status: {status}")
+    with _required_connection(project) as connection:
+        row = connection.execute("SELECT id FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+        if row is None:
+            return None
+        connection.execute(
+            "UPDATE attempts SET result_path = ?, status = ?, updated_at = ? WHERE id = ?",
+            (result_path, status, utc_now(), attempt_id),
+        )
+        _record_event(
+            connection,
+            "attempt_completed",
+            actor,
+            {"attempt_id": attempt_id, "result_path": result_path, "status": status},
+        )
+    return get_attempt(project, attempt_id)
+
+
+def get_attempt(project: Project, attempt_id: str) -> dict[str, Any] | None:
+    """Fetch an attempt record by ID."""
+    connection = connect_state(project, create=False)
+    if connection is None:
+        return None
+    try:
+        row = connection.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+        if row is None:
+            return None
+        return dict(row)
+    finally:
+        connection.close()
+
+
+def list_attempts(project: Project) -> list[dict[str, Any]]:
+    """List all attempt records."""
+    connection = connect_state(project, create=False)
+    if connection is None:
+        return []
+    try:
+        return [
+            dict(row)
+            for row in connection.execute("SELECT * FROM attempts ORDER BY created_at, id")
+        ]
+    finally:
+        connection.close()
+
+
+def record_critique(
+    project: Project,
+    attempt_id: str,
+    *,
+    checklist: list[dict[str, Any]],
+    notes: str = "",
+    actor: str = "local",
+) -> dict[str, Any] | None:
+    """Record checklist critique results for an attempt."""
+    with _required_connection(project) as connection:
+        row = connection.execute("SELECT id FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+        if row is None:
+            return None
+        existing = connection.execute(
+            "SELECT id FROM critiques WHERE attempt_id = ?", (attempt_id,)
+        ).fetchone()
+        if existing is not None:
+            raise StateError(f"Critique already exists for attempt {attempt_id}")
+        critique_id = str(uuid.uuid4())
+        now = utc_now()
+        connection.execute(
+            "INSERT INTO critiques "
+            "(id, attempt_id, checklist, notes, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                critique_id,
+                attempt_id,
+                json.dumps(checklist, sort_keys=True),
+                notes,
+                now,
+                now,
+            ),
+        )
+        _record_event(
+            connection,
+            "critique_recorded",
+            actor,
+            {
+                "critique_id": critique_id,
+                "attempt_id": attempt_id,
+                "all_passed": all(bool(entry.get("passed", False)) for entry in checklist),
+            },
+        )
+    return get_critique(project, attempt_id)
+
+
+def get_critique(project: Project, attempt_id: str) -> dict[str, Any] | None:
+    """Fetch the critique record for an attempt."""
+    connection = connect_state(project, create=False)
+    if connection is None:
+        return None
+    try:
+        row = connection.execute(
+            "SELECT * FROM critiques WHERE attempt_id = ?", (attempt_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        critique = dict(row)
+        critique["checklist"] = json.loads(str(critique["checklist"] or "{}"))
+        return critique
+    finally:
+        connection.close()
+
+
+def list_critiques(project: Project) -> list[dict[str, Any]]:
+    """List all critique records."""
+    connection = connect_state(project, create=False)
+    if connection is None:
+        return []
+    try:
+        result: list[dict[str, Any]] = []
+        for row in connection.execute("SELECT * FROM critiques ORDER BY created_at, id"):
+            item = dict(row)
+            item["checklist"] = json.loads(str(item["checklist"] or "{}"))
+            result.append(item)
+        return result
+    finally:
+        connection.close()
+
+
+def revision_cap_for(project: Project, step: str) -> int:
+    """Return the revision cap for a pipeline step.
+
+    Stage 3a uses a fixed cap of 2 revisions (initial attempt plus up to two
+    revise cycles). Future stages may read this from project config.
+    """
+    if step not in {"generate", "critique"}:
+        raise StateError(f"Unknown pipeline step: {step}")
+    return 2
+
+
+def revision_count_for_attempt(project: Project, attempt_id: str) -> int:
+    """Count how many revision attempts descend from a given attempt."""
+    connection = connect_state(project, create=False)
+    if connection is None:
+        return 0
+    try:
+        row = connection.execute("SELECT id FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+        if row is None:
+            return 0
+        count = connection.execute(
+            "SELECT COUNT(*) FROM attempts WHERE parent_attempt_id = ?",
+            (attempt_id,),
+        ).fetchone()[0]
+        return int(count)
+    finally:
+        connection.close()
+
+
+def _spec_items_from_spec(spec: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build checklist spec items from a spec record."""
+    items: list[dict[str, Any]] = []
+    items.append(
+        {
+            "id": "subject",
+            "description": f"Subject: {spec.get('subject', '')}",
+        }
+    )
+    palette = str(spec.get("palette", ""))
+    if palette:
+        items.append({"id": "palette", "description": f"Palette: {palette}"})
+    attributes = spec.get("attributes", {})
+    if isinstance(attributes, dict):
+        for key, value in cast("dict[str, Any]", attributes).items():
+            items.append({"id": f"attr:{key}", "description": f"Attribute {key}: {value}"})
+    if not items:
+        items.append({"id": "default", "description": "Generated image matches spec"})
+    return items
+
+
+def generate_asset_pipeline(
+    project: Project,
+    *,
+    asset_id: str,
+    recipe_id: str,
+    provider: Any,
+    spec: dict[str, Any] | None = None,
+    parent_attempt_id: str | None = None,
+    actor: str = "local",
+) -> dict[str, Any]:
+    """Run generate → critique → revise within a revision cap.
+
+    Steps:
+    1. Upsert the spec for the asset (or use the provided spec).
+    2. Create an attempt record.
+    3. Compile the prompt from recipe + spec.
+    4. Call provider.generate_image to render the candidate.
+    5. Complete the attempt with the result path.
+    6. Build spec items from the spec.
+    7. Call provider.critique_image to score each spec item.
+    8. Record the critique.
+    9. If not all passed and revision cap allows, create a revision attempt.
+
+    Returns a dict with attempt, critique, and revision info.
+    """
+    if spec is None:
+        spec = {
+            "asset_id": asset_id,
+            "subject": asset_id,
+            "attributes": {},
+            "palette": "",
+            "style_anchor_id": "",
+            "recipe_id": recipe_id,
+        }
+
+    upsert_spec(
+        project,
+        asset_id,
+        subject=str(spec.get("subject", asset_id)),
+        attributes=spec.get("attributes", {}),
+        palette=str(spec.get("palette", "")),
+        style_anchor_id=spec.get("style_anchor_id"),
+        recipe_id=recipe_id,
+        actor=actor,
+    )
+
+    attempt = try_generate_attempt(
+        project,
+        asset_id,
+        spec,
+        recipe_id,
+        parent_attempt_id=parent_attempt_id,
+        actor=actor,
+    )
+
+    recipe = fetch_recipe(project, recipe_id)
+    if recipe is None:
+        raise StateError(f"Recipe not found: {recipe_id}")
+
+    refs: dict[str, Any] = {}
+    prompt = compile_prompt(recipe, spec, refs) if recipe else f"Generate {asset_id}"
+
+    generated = provider.generate_image(prompt, refs)
+
+    result_path = str(generated.get("result_path", ""))
+    complete_attempt(
+        project,
+        attempt["id"],
+        result_path=result_path,
+        status="success",
+        actor=actor,
+    )
+
+    spec_items = _spec_items_from_spec(spec)
+    critique_result = provider.critique_image(result_path, spec_items)
+
+    record_critique(
+        project,
+        attempt["id"],
+        checklist=critique_result.get("checklist", []),
+        notes=str(critique_result.get("notes", "")),
+        actor=actor,
+    )
+
+    all_passed = bool(critique_result.get("all_passed", False))
+    revision_cap = revision_cap_for(project, "generate")
+    current_count = revision_count_for_attempt(project, attempt["id"])
+
+    revision_info: dict[str, Any] = {
+        "all_passed": all_passed,
+        "revision_cap": revision_cap,
+        "revision_count": current_count,
+        "can_revise": (not all_passed) and current_count < revision_cap,
+    }
+
+    return {
+        "attempt": attempt,
+        "prompt": prompt,
+        "image_metadata": generated,
+        "critique": critique_result,
+        "revision": revision_info,
+    }
+
+
+def revise_asset_pipeline(
+    project: Project,
+    *,
+    previous_attempt_id: str,
+    provider: Any,
+    spec_updates: dict[str, Any] | None = None,
+    actor: str = "local",
+) -> dict[str, Any]:
+    """Create a revision attempt from a previous attempt.
+
+    Fetches the previous attempt's spec, applies spec_updates, creates a new
+    attempt with parent_attempt_id pointing to the previous one, then runs
+    generate → critique.
+    """
+    previous = get_attempt(project, previous_attempt_id)
+    if previous is None:
+        raise StateError(f"Attempt not found: {previous_attempt_id}")
+
+    spec_record = get_spec(project, str(previous["spec_id"]))
+    if spec_record is None:
+        raise StateError(f"Spec not found for attempt {previous_attempt_id}")
+
+    asset_id = str(previous["spec_id"])
+    recipe_id = str(previous["recipe_id"])
+
+    merged_spec = dict(spec_record)
+    if spec_updates:
+        merged_spec.update(spec_updates)
+        merged_spec["updated_at"] = utc_now()
+
+    return generate_asset_pipeline(
+        project,
+        asset_id=asset_id,
+        recipe_id=recipe_id,
+        provider=provider,
+        spec=merged_spec,
+        parent_attempt_id=previous_attempt_id,
+        actor=actor,
+    )
 
 
 @contextmanager
