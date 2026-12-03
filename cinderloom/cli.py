@@ -13,7 +13,19 @@ from typing import Any
 from .fake_provider import critique_image as fake_critique_image
 from .fake_provider import generate_image as fake_generate_image
 from .manifest import ManifestError
-from .project import CONFIG_NAME, Project, ProjectError, load_project, validate_config_paths
+from .openrouter_adapter import (
+    openrouter_critique_image,
+    openrouter_generate_image,
+    openrouter_verify_key,
+)
+from .project import (
+    CONFIG_NAME,
+    Project,
+    ProjectError,
+    load_project,
+    model_for_step,
+    validate_config_paths,
+)
 from .state import (
     StateError,
     claim_task,
@@ -34,6 +46,23 @@ from .state import (
     transition_task,
     utc_now,
 )
+
+
+def _make_openrouter_generate_fn(model: str) -> object:
+    def generate_fn(
+        prompt: str, refs: dict[str, Any], output_path: Path | None = None
+    ) -> dict[str, Any]:
+        return openrouter_generate_image(prompt, refs, output_path, model=model)
+
+    return generate_fn
+
+
+def _make_openrouter_critique_fn(model: str) -> object:
+    def critique_fn(image_path: str | Path, spec_items: list[dict[str, Any]]) -> dict[str, Any]:
+        return openrouter_critique_image(image_path, spec_items, model=model)
+
+    return critique_fn
+
 
 MEMORY_FILES = {
     "README.md": (
@@ -171,18 +200,31 @@ def doctor_report(project: Project, online: bool = False) -> tuple[dict[str, obj
             ".cinderloom/ is not known to be gitignored; add it yourself "
             "(Cinderloom will not edit .gitignore)."
         )
+    online_report: dict[str, object] | None = None
+    if online:
+        key_configured = bool(os.environ.get("CINDERLOOM_OPENAI_KEY"))
+        online_report = {
+            "requested": True,
+            "key_configured": key_configured,
+        }
+        if key_configured:
+            try:
+                verification = openrouter_verify_key()
+                online_report["verified"] = True
+                online_report["model_count"] = len(verification.get("models", []))
+            except StateError as exc:
+                online_report["verified"] = False
+                online_report["error"] = str(exc)
+        else:
+            online_report["verified"] = None
+
     result = {
         **project_report(project),
         "offline": {
             "ok": not errors,
             "checks": ["config", "target", "configured paths"],
         },
-        "online": {
-            "requested": online,
-            "key_configured": bool(os.environ.get("CINDERLOOM_OPENAI_KEY")),
-        }
-        if online
-        else None,
+        "online": online_report,
         "warnings": warnings,
         "errors": errors,
     }
@@ -239,6 +281,15 @@ def _parser() -> argparse.ArgumentParser:
     generate.add_argument("--asset-id", required=True, help="Asset ID to generate")
     generate.add_argument("--recipe-id", required=True, help="Recipe ID to use")
     generate.add_argument("--actor", default="local")
+    generate.add_argument(
+        "--provider",
+        choices=["fake", "openrouter"],
+        default="fake",
+        help="Provider to use for generation and critique",
+    )
+    generate.add_argument(
+        "--model", help="Model override for the provider (defaults to project step assignment)"
+    )
     recipes = subparsers.add_parser("recipes", help="list or manage recipes")
     recipes.add_argument("--project")
     recipes.add_argument("action", choices=["list", "insert"], default="list")
@@ -247,6 +298,13 @@ def _parser() -> argparse.ArgumentParser:
     attempts.add_argument("--project")
     attempts.add_argument("action", choices=["list", "revise"], default="list")
     attempts.add_argument("--previous-attempt-id", help="Attempt ID to revise (for revise action)")
+    attempts.add_argument(
+        "--provider",
+        choices=["fake", "openrouter"],
+        default="fake",
+        help="Provider to use for generation and critique",
+    )
+    attempts.add_argument("--model", help="Model override for the provider")
     critiques = subparsers.add_parser("critiques", help="list critiques")
     critiques.add_argument("--project")
     critiques.add_argument("action", choices=["list"], default="list")
@@ -334,6 +392,15 @@ def main(argv: list[str] | None = None) -> int:
             if not args.asset_id:
                 raise StateError("--asset-id is required to generate.")
 
+            provider_name = args.provider or "fake"
+            model = args.model or model_for_step(project, "generate")
+            if provider_name == "openrouter":
+                generate_fn = _make_openrouter_generate_fn(model)
+                critique_fn = _make_openrouter_critique_fn(model)
+            else:
+                generate_fn = fake_generate_image
+                critique_fn = fake_critique_image
+
             # Build spec from existing need or minimal default
             needs_result = list_needs(project)
             matching_needs = [n for n in needs_result if n.get("asset_id") == args.asset_id]
@@ -365,8 +432,8 @@ def main(argv: list[str] | None = None) -> int:
                 project,
                 asset_id=args.asset_id,
                 recipe_id=args.recipe_id,
-                generate_fn=fake_generate_image,
-                critique_fn=fake_critique_image,
+                generate_fn=generate_fn,
+                critique_fn=critique_fn,
                 spec=spec,
                 output_path=output_path,
                 actor=args.actor,
@@ -427,13 +494,22 @@ def main(argv: list[str] | None = None) -> int:
                 _require_trusted(project)
                 if not args.previous_attempt_id:
                     raise StateError("--previous-attempt-id is required to revise.")
+                provider_name = args.provider or "fake"
+                model = args.model or model_for_step(project, "generate")
+                if provider_name == "openrouter":
+                    generate_fn = _make_openrouter_generate_fn(model)
+                    critique_fn = _make_openrouter_critique_fn(model)
+                else:
+                    generate_fn = fake_generate_image
+                    critique_fn = fake_critique_image
+
                 revised_name = f"revised-{args.previous_attempt_id[:8]}.png"
                 output_path = project.root / ".cinderloom" / "outputs" / revised_name
                 result = revise_asset_pipeline(
                     project,
                     previous_attempt_id=args.previous_attempt_id,
-                    generate_fn=fake_generate_image,
-                    critique_fn=fake_critique_image,
+                    generate_fn=generate_fn,
+                    critique_fn=critique_fn,
                     output_path=output_path,
                     actor=args.actor,
                 )
