@@ -140,6 +140,7 @@ The project owner develops a small 2D game **by hand, alongside Cinderloom**, to
 - **Candidate:** a small TypeScript/HTML 2D game (e.g. top-down arena or card/turn-based), roughly 15–20 assets: a player with 3 states, 2 enemies, a tileset or backdrop, a title screen, a HUD and a few icons. Concept is the owner's choice. No audio at first.
 - **Checkpoint outcome:** a short written note (friction, missing features, surprises, go/no-go for the next stage). True product decisions it reveals update this plan before the next stage starts. Implementation agents may read the notes but do not run the checkpoints.
 - **Checkpoints are not pass criteria:** automated stage tests stay on fixtures and fake providers, and the offline-first and safety rules are unchanged. A stage is built to pass its tests; the checkpoint judges whether it is useful.
+- **Pilot preparation and field guide:** see [PILOT_GUIDE.md](PILOT_GUIDE.md) for upfront requirements, target initialization, example Cinderloom actions, current implementation limitations, and suggested evaluation questions. The guide is a practical companion to this plan, not a new pass criterion.
 
 ## Testable stages
 
