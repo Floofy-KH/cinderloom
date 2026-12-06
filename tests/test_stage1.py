@@ -63,11 +63,46 @@ def test_init_is_idempotent_and_preserves_user_file(tmp_path, capsys):
     assert '"mcp", "--project"' in guide
     assert any("will not edit .gitignore" in warning for warning in first["warnings"])
     assert (target / "memory" / "concept.md").read_text(encoding="utf-8") == "my concept"
+    (target / "AGENTS.md").write_text("user agent instructions", encoding="utf-8")
+    assert main(["init", "--project", str(target)]) == 0
+    capsys.readouterr()
+    assert (target / "AGENTS.md").read_text(encoding="utf-8") == "user agent instructions"
     (target / "CINDERLOOM.md").write_text("user-edited instructions", encoding="utf-8")
     assert main(["init", "--project", str(target)]) == 0
     second = json.loads(capsys.readouterr().out)
     assert second["created"] == []
     assert (target / "CINDERLOOM.md").read_text(encoding="utf-8") == "user-edited instructions"
+
+
+def test_init_creates_actionable_cinderloom_guidance(tmp_path, capsys):
+    target = tmp_path / "agent-game"
+    target.mkdir()
+
+    assert main(["init", "--project", str(target)]) == 0
+    capsys.readouterr()
+
+    guide = (target / "CINDERLOOM.md").read_text(encoding="utf-8")
+    assert "tracks declared asset needs and development tasks" in guide
+    assert "use `need_declare`" in guide
+    assert "not currently exposed through MCP" in guide
+    assert "does not read these notes into generation" in guide
+    assert not (target / "AGENTS.md").exists()
+
+
+def test_setup_guide_explains_first_time_agent_bootstrap():
+    setup = Path(__file__).parents[1] / "SETUP.md"
+    guide = setup.read_text(encoding="utf-8")
+    assert "absolute path to the game project" in guide
+    assert "project_info" in guide
+    assert "permission_mode" in guide
+    assert "Do not claim success until the connection is active." in guide
+    assert "existing agent-instructions file" in guide
+    assert "activate the installed Cinderloom skill" in guide
+    assert "CINDERLOOM.md" in guide
+    assert "If skill support is unavailable" in guide
+    skill = setup.parent / "skills" / "cinderloom" / "SKILL.md"
+    assert skill.is_file()
+    assert "Before using Cinderloom" in skill.read_text(encoding="utf-8")
 
 
 def test_model_precedence_and_path_escape_detection(tmp_path):
